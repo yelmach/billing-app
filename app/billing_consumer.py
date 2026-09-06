@@ -18,7 +18,7 @@ def callback(ch, method, properties, body):
 		db.session.commit()
 		ch.basic_ack(delivery_tag=method.delivery_tag)
 		
-	except (json.JSONDecodeError, KeyError, ValueError) as e:
+	except (json.JSONDecodeError, KeyError, TypeError, ValueError, OverflowError) as e:
 		ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
 		
 	except SQLAlchemyError as e:
