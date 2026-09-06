@@ -55,3 +55,31 @@ def test_database_failure_rolls_back_and_requeues(session):
     session.rollback.assert_called_once()
     channel.basic_nack.assert_called_once_with(delivery_tag=7, requeue=True)
     channel.basic_ack.assert_not_called()
+
+
+def test_consumer_reconnects_after_connection_failure(app, monkeypatch):
+    consume_once = Mock(
+        side_effect=[billing_consumer.pika.exceptions.AMQPConnectionError(), None]
+    )
+    sleep = Mock()
+    monkeypatch.setattr(billing_consumer, "_consume_once", consume_once)
+    monkeypatch.setattr(billing_consumer.time, "sleep", sleep)
+
+    billing_consumer.start_consuming(app, retry_delay=0.01, max_attempts=2)
+
+    assert consume_once.call_count == 2
+    sleep.assert_called_once_with(0.01)
+
+
+def test_consumer_stops_after_configured_attempts(app, monkeypatch):
+    consume_once = Mock(
+        side_effect=billing_consumer.pika.exceptions.AMQPConnectionError()
+    )
+    sleep = Mock()
+    monkeypatch.setattr(billing_consumer, "_consume_once", consume_once)
+    monkeypatch.setattr(billing_consumer.time, "sleep", sleep)
+
+    billing_consumer.start_consuming(app, retry_delay=0.01, max_attempts=2)
+
+    assert consume_once.call_count == 2
+    sleep.assert_called_once_with(0.01)
