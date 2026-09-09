@@ -1,0 +1,184 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - when: never
+
+stages:
+  - build
+  - test
+  - scan
+  - containerize
+  - deploy_staging
+  - approval
+  - deploy_production
+
+variables:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  APP_NAME: billing-app
+  DOCKERHUB_USERNAME: yelmach
+  AWS_DEFAULT_REGION: eu-west-2
+
+.deployment_rules:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - when: never
+
+build:
+  stage: build
+  image: python:3.12-alpine
+  script:
+    - python -m compileall -q app server.py
+    - mkdir -p dist/application
+    - cp -r app server.py requirements.txt Dockerfile dist/application/
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - dist/application/
+
+tests:
+  stage: test
+  image: python:3.12-alpine
+  services:
+    - name: postgres:16-alpine
+      alias: billing-postgres-ci
+    - name: rabbitmq:4-alpine
+      alias: billing-rabbitmq-ci
+  variables:
+    POSTGRES_DB: code_keeper_test
+    POSTGRES_USER: test_user
+    POSTGRES_PASSWORD: test_password
+    RABBITMQ_DEFAULT_USER: test_user
+    RABBITMQ_DEFAULT_PASS: test_password
+    TEST_DATABASE_URL: postgresql+psycopg2://test_user:test_password@billing-postgres-ci:5432/code_keeper_test
+    TEST_RABBITMQ_HOST: billing-rabbitmq-ci
+    TEST_RABBITMQ_PORT: "5672"
+    TEST_RABBITMQ_USER: test_user
+    TEST_RABBITMQ_PASSWORD: test_password
+  script:
+    - python -m pip install --no-cache-dir -r requirements-dev.txt
+    - |
+      database_ready=false
+      rabbitmq_ready=false
+      for attempt in $(seq 1 30); do
+        if python -c "import os; from sqlalchemy import create_engine; e = create_engine(os.environ['TEST_DATABASE_URL'], connect_args={'connect_timeout': 2}); c = e.connect(); c.close(); e.dispose()"; then
+          database_ready=true
+          break
+        fi
+        sleep 2
+      done
+      test "$database_ready" = true
+      for attempt in $(seq 1 30); do
+        if python -c "import os, pika; c = pika.BlockingConnection(pika.ConnectionParameters(host=os.environ['TEST_RABBITMQ_HOST'], port=int(os.environ['TEST_RABBITMQ_PORT']), credentials=pika.PlainCredentials(os.environ['TEST_RABBITMQ_USER'], os.environ['TEST_RABBITMQ_PASSWORD']), socket_timeout=2, stack_timeout=3)); c.close()"; then
+          rabbitmq_ready=true
+          break
+        fi
+        sleep 2
+      done
+      test "$rabbitmq_ready" = true
+    - python -m pytest -q -m "unit or integration" --junitxml=junit.xml
+  artifacts:
+    when: always
+    expire_in: 7 days
+    reports:
+      junit: junit.xml
+
+dependency_scan:
+  stage: scan
+  image: python:3.12-alpine
+  script:
+    - python -m pip install --no-cache-dir pip-audit==2.10.1
+    - python -m pip_audit -r requirements.txt
+
+sonarqube:
+  stage: scan
+  image:
+    name: sonarsource/sonar-scanner-cli:12.1.0.3233_8.0.1
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "0"
+    SONAR_USER_HOME: "$CI_PROJECT_DIR/.sonar"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - when: never
+  script:
+    - test -n "$SONAR_HOST_URL"
+    - test -n "$SONAR_TOKEN"
+    - >-
+      sonar-scanner
+      -Dsonar.host.url="$SONAR_HOST_URL"
+      -Dsonar.token="$SONAR_TOKEN"
+      -Dsonar.projectKey="$APP_NAME"
+      -Dsonar.sources=app,server.py
+      -Dsonar.tests=tests
+      -Dsonar.python.version=3.12
+      -Dsonar.qualitygate.wait=true
+
+containerize:
+  stage: containerize
+  image:
+    name: moby/buildkit:v0.33.0-rootless
+    entrypoint: [""]
+  variables:
+    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+    DOCKER_CONFIG: /tmp/.docker
+    XDG_RUNTIME_DIR: /tmp/buildkit
+  dependencies:
+    - build
+  script:
+    - mkdir -p "$DOCKER_CONFIG" "$XDG_RUNTIME_DIR"
+    - chmod 700 "$DOCKER_CONFIG" "$XDG_RUNTIME_DIR"
+    - export IMAGE_URI="${DOCKERHUB_USERNAME}/${APP_NAME}:${CI_COMMIT_SHA}"
+    - export IMAGE_OUTPUT="type=oci,dest=/tmp/application-image.tar"
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ] && [ "$CI_COMMIT_REF_PROTECTED" = "true" ]; then
+        test -n "$DOCKERHUB_TOKEN"
+        auth=$(printf '%s:%s' "$DOCKERHUB_USERNAME" "$DOCKERHUB_TOKEN" | base64 | tr -d '\n')
+        printf '{"auths":{"https://index.docker.io/v1/":{"auth":"%s"}}}\n' "$auth" > "$DOCKER_CONFIG/config.json"
+        export IMAGE_OUTPUT="type=image,name=$IMAGE_URI,push=true"
+      fi
+    - buildctl-daemonless.sh build --frontend dockerfile.v0 --local context=dist/application --local dockerfile=dist/application --output "$IMAGE_OUTPUT"
+
+.aws_deploy:
+  image:
+    name: amazon/aws-cli:2.36.38
+    entrypoint: [""]
+  extends: .deployment_rules
+  before_script:
+    - |
+      if command -v dnf >/dev/null 2>&1; then
+        dnf install -y jq
+      else
+        yum install -y jq
+      fi
+    - test -n "$AWS_ACCESS_KEY_ID"
+    - test -n "$AWS_SECRET_ACCESS_KEY"
+
+deploy_staging:
+  stage: deploy_staging
+  extends: .aws_deploy
+  resource_group: staging
+  environment:
+    name: staging
+  script:
+    - sh scripts/deploy_ecs.sh staging "${DOCKERHUB_USERNAME}/${APP_NAME}:${CI_COMMIT_SHA}"
+
+approve_production:
+  stage: approval
+  extends: .deployment_rules
+  when: manual
+  allow_failure: false
+  script:
+    - echo "Production deployment approved for commit $CI_COMMIT_SHA by $GITLAB_USER_LOGIN"
+
+deploy_production:
+  stage: deploy_production
+  extends: .aws_deploy
+  resource_group: production
+  environment:
+    name: production
+  script:
+    - sh scripts/deploy_ecs.sh production "${DOCKERHUB_USERNAME}/${APP_NAME}:${CI_COMMIT_SHA}"
